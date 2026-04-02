@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>마인크래프트: 물리 및 대시 업데이트</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        #crosshair {
+            position: absolute; top: 50%; left: 50%; width: 10px; height: 10px;
+            border: 2px solid white; transform: translate(-50%, -50%);
+            pointer-events: none; z-index: 50;
+        }
+        #mining-progress {
+            position: absolute; top: 60%; left: 50%; width: 100px; height: 5px;
+            background: rgba(0,0,0,0.5); transform: translateX(-50%); display: none;
+        }
+        #mining-bar { width: 0%; height: 100%; background: #fff; }
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.8); color: white;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            z-index: 100; cursor: pointer;
+        }
+        .hud { position: absolute; top: 20px; left: 20px; color: white; text-shadow: 2px 2px 2px black; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+    <div id="crosshair"></div>
+    <div id="mining-progress"><div id="mining-bar"></div></div>
+    <div id="overlay"><h1>클릭하여 시작</h1><p>W,A,S,D: 이동 | Shift: 달리기 | Space: 점프</p></div>
+    <div class="hud" id="hud">상태: 대기 중</div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/PointerLockControls.js"></script>
+
+    <script>
+        const hud = document.getElementById('hud');
+        const overlay = document.getElementById('overlay');
+        const mProgress = document.getElementById('mining-progress');
+        const mBar = document.getElementById('mining-bar');
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87ceeb);
+        scene.fog = new THREE.Fog(0x87ceeb, 1, 100);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const controls = new THREE.PointerLockControls(camera, document.body);
+        overlay.addEventListener('click', () => controls.lock());
+        controls.addEventListener('lock', () => overlay.style.display = 'none');
+        controls.addEventListener('unlock', () => overlay.style.display = 'flex');
+
+        const light = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2);
+        scene.add(light);
+
+        // 블록 및 맵 데이터 보관용
+        const blocks = [];
+        const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+        const mats = {
+            grass: new THREE.MeshLambertMaterial({ color: 0x4d9043 }),
+            wood: new THREE.MeshLambertMaterial({ color: 0x614126 }),
+            leaf: new THREE.MeshLambertMaterial({ color: 0x2d5a27 }),
+            water: new THREE.MeshLambertMaterial({ color: 0x1e90ff, transparent: true, opacity: 0.6 })
+        };
+        const miningTimes = { "grass": 500, "wood": 1500, "leaf": 200 };
+
+        // 바다 생성
+        const water = new THREE.Mesh(new THREE.PlaneGeometry(1000, 1000), mats.water);
+        water.rotation.x = -Math.PI / 2;
+        water.position.y = 0.5;
+        scene.add(water);
+
+        // 섬 생성 로직
+        function addBlock(x, y, z, type) {
+            const b = new THREE.Mesh(boxGeo, mats[type]);
+            b.name = type;
+            b.position.set(x, y, z);
+            scene.add(b);
+            blocks.push(b);
+        }
+
+        for(let x = -12; x <= 12; x++) {
+            for(let z = -12; z <= 12; z++) {
+                if(Math.sqrt(x*x + z*z) < 10) {
+                    addBlock(x, 1, z, "grass"); // 바닥 블록 y=1 고정
+                    
+                    if(Math.random() < 0.02 && Math.sqrt(x*x + z*z) > 4) {
+                        for(let i=2; i<=4; i++) addBlock(x, i, z, "wood");
+                        for(let ix=-1; ix<=1; ix++) {
+                            for(let iz=-1; iz<=1; iz++) addBlock(x+ix, 5, z+iz, "leaf");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 컨트롤 변수
+        let moveF = false, moveB = false, moveL = false, moveR = false, isSprinting = false, canJump = false;
+        let velocity = new THREE.Vector3(), direction = new THREE.Vector3();
+
+        document.addEventListener('keydown', (e) => {
+            if(e.code === 'KeyW') moveF = true;
+            if(e.code === 'KeyS') moveB = true;
+            if(e.code === 'KeyA') moveL = true;
+            if(e.code === 'KeyD') moveR = true;
+            if(e.code === 'ShiftLeft') isSprinting = true;
+            if(e.code === 'Space' && canJump) { velocity.y += 4.5; canJump = false; }
+        });
+        document.addEventListener('keyup', (e) => {
+            if(e.code === 'KeyW') moveF = false;
+            if(e.code === 'KeyS') moveB = false;
+            if(e.code === 'KeyA') moveL = false;
+            if(e.code === 'KeyD') moveR = false;
+            if(e.code === 'ShiftLeft') isSprinting = false;
+        });
+
+        // 채광 로직
+        let miningTarget = null, miningStartTime = 0, isMining = false;
+        window.addEventListener('mousedown', (e) => {
+            if(!controls.isLocked) return;
+            if(e.button === 0) {
+                const ray = new THREE.Raycaster();
+                ray.setFromCamera(new THREE.Vector2(), camera);
+                const intersects = ray.intersectObjects(blocks);
+                if(intersects.length > 0) {
+                    miningTarget = intersects[0].object;
+                    miningStartTime = Date.now();
+                    isMining = true;
+                    mProgress.style.display = 'block';
+                }
+            }
+            if(e.button === 2) { // 우클릭 설치
+                const ray = new THREE.Raycaster();
+                ray.setFromCamera(new THREE.Vector2(), camera);
+                const intersects = ray.intersectObjects(blocks);
+                if(intersects.length > 0) {
+                    const b = new THREE.Mesh(boxGeo, mats.grass);
+                    b.name = "grass";
+                    b.position.copy(intersects[0].object.position).add(intersects[0].face.normal);
+                    scene.add(b);
+                    blocks.push(b);
+                }
+            }
+        });
+        window.addEventListener('mouseup', () => { isMining = false; miningTarget = null; mProgress.style.display = 'none'; });
+        window.oncontextmenu = (e) => e.preventDefault();
+
+        camera.position.set(0, 5, 10);
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if(controls.isLocked) {
+                const delta = 0.016;
+                const charPos = controls.getObject().position;
+
+                // 1. 물리 가속도 처리
+                velocity.x -= velocity.x * 10.0 * delta;
+                velocity.z -= velocity.z * 10.0 * delta;
+                velocity.y -= 15.0 * delta; // 중력
+
+                direction.z = Number(moveF) - Number(moveB);
+                direction.x = Number(moveR) - Number(moveL);
+                direction.normalize();
+
+                // 2. 속도 결정 (기본 걷기 속도 하향 + 쉬프트 대시)
+                let currentSpeed = isSprinting ? 28.0 : 16.0;
+                
+                // 바다 수영 체크
+                if(charPos.y < 1.2) {
+                    currentSpeed *= 0.4;
+                    hud.textContent = "상태: 수영 중";
+                } else {
+                    hud.textContent = isSprinting ? "상태: 달리는 중 (Shift)" : "상태: 걷는 중";
+                }
+
+                if(moveF || moveB) velocity.z -= direction.z * currentSpeed * delta;
+                if(moveL || moveR) velocity.x -= direction.x * currentSpeed * delta;
+
+                controls.moveRight(-velocity.x * delta);
+                controls.moveForward(-velocity.z * delta);
+                charPos.y += (velocity.y * delta);
+
+                // 3. 지형 충돌 감지 (땅 위에 서있기)
+                // 현재 캐릭터 아래에 블록이 있는지 확인
+                let onObject = false;
+                const playerX = Math.round(charPos.x);
+                const playerZ = Math.round(charPos.z);
+                
+                // 현재 서있는 위치 아래(y=1)에 블록이 있는지 체크
+                const standBlock = blocks.find(b => 
+                    Math.abs(b.position.x - charPos.x) < 0.7 && 
+                    Math.abs(b.position.z - charPos.z) < 0.7 &&
+                    b.position.y < charPos.y && b.position.y > charPos.y - 2.5
+                );
+
+                if (standBlock) {
+                    const groundY = standBlock.position.y + 1.0; // 블록 윗면 높이 + 카메라 높이 보정
+                    if (charPos.y < groundY + 0.5) {
+                        velocity.y = Math.max(0, velocity.y);
+                        charPos.y = groundY + 0.5; // 눈높이 고정
+                        canJump = true;
+                        onObject = true;
+                    }
+                }
+
+                // 바다 밑바닥 제한
+                if(charPos.y < 0.8) {
+                    charPos.y = 0.8;
+                    velocity.y = 0;
+                    canJump = true;
+                }
+
+                // 4. 채광 업데이트
+                if(isMining && miningTarget) {
+                    const elapsed = Date.now() - miningStartTime;
+                    const required = miningTimes[miningTarget.name] || 500;
+                    const percent = Math.min((elapsed / required) * 100, 100);
+                    mBar.style.width = percent + '%';
+                    if(elapsed >= required) {
+                        scene.remove(miningTarget);
+                        blocks.splice(blocks.indexOf(miningTarget), 1);
+                        isMining = false; mProgress.style.display = 'none';
+                    }
+                }
+            }
+            renderer.render(scene, camera);
+        }
+        animate();
+    </script>
+</body>
+</html>
